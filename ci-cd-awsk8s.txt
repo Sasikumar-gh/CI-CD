@@ -1,4 +1,3 @@
-```groovy
 pipeline {
     agent any
 
@@ -6,7 +5,7 @@ pipeline {
         AWS_REGION        = 'ap-southeast-2'
         EKS_CLUSTER_NAME  = 'mycluster'
 
-        DOCKER_IMAGE      = 'jsachdev07/addressbook'
+        DOCKER_IMAGE      = 'dsasii/addressbook'
         DOCKER_CREDENTIALS = 'dockerhub'
         AWS_CREDENTIALS    = 'aws-eks-creds'
 
@@ -20,7 +19,7 @@ pipeline {
         stage('Checkout') {
             steps {
                 git branch: 'main',
-                    url: 'https://github.com/jsachdev07/DevOpsClassCodes.git'
+                    url: 'https://github.com/Sasikumar-gh/DevOpsClassCodes.git'
             }
         }
 
@@ -122,4 +121,4 @@ pipeline {
         }
     }
 }
-```
+
