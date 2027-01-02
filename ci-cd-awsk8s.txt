@@ -4,7 +4,7 @@ pipeline {
 
     environment {
         AWS_REGION        = 'ap-southeast-2'
-        EKS_CLUSTER_NAME  = 'my-eks-cluster'
+        EKS_CLUSTER_NAME  = 'mycluster'
 
         DOCKER_IMAGE      = 'jsachdev07/addressbook'
         DOCKER_CREDENTIALS = 'dockerhub'
