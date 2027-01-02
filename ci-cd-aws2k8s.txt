@@ -1,0 +1,342 @@
+pipeline {
+    agent any
+
+    options {
+        disableConcurrentBuilds()
+        timestamps()
+    }
+
+    environment {
+        AWS_DEFAULT_REGION = 'ap-southeast-2'
+        AWS_REGION = 'ap-southeast-2'
+
+        EKS_CLUSTER_NAME = 'mycluster'
+        K8S_NAMESPACE = 'default'
+
+        DOCKERHUB_USERNAME = 'dsasii'
+        DOCKER_IMAGE = 'dsasii/addressbook'
+
+        APP_NAME = 'addressbook'
+
+        KUBECONFIG = "${WORKSPACE}/eks-kubeconfig"
+    }
+
+    stages {
+
+        // 1. Checkout source code
+
+        stage('Checkout GitHub') {
+            steps {
+                echo 'Checking out application source code...'
+
+                git branch: 'main',
+                    url: 'https://github.com/jsachdev07/DevOpsClassCodes.git'
+
+                sh '''
+                    echo "Repository checkout completed."
+                    ls -la
+                '''
+            }
+        }
+
+        // 2. Verify build tools
+
+        stage('Check Build Tools') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Checking Java..."
+                    java -version
+
+                    echo "Checking Maven..."
+                    if [ -f ./mvnw ]; then
+                        chmod +x ./mvnw
+                        ./mvnw -version
+                    else
+                        mvn -version
+                    fi
+
+                    echo "Checking Docker..."
+                    docker --version
+                '''
+            }
+        }
+
+        // 3. Build application
+
+        stage('Maven Build') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Building Spring Boot application..."
+
+                    if [ -f ./mvnw ]; then
+                        ./mvnw clean package
+                    else
+                        mvn clean package
+                    fi
+
+                    echo "Checking WAR artifact..."
+
+                    test -f target/addressbook.war
+
+                    ls -lh target/addressbook.war
+                '''
+            }
+        }
+
+        // 4. Run tests
+
+        stage('Unit Tests') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Running Maven tests..."
+
+                    if [ -f ./mvnw ]; then
+                        ./mvnw test
+                    else
+                        mvn test
+                    fi
+                '''
+            }
+        }
+
+        // 5. Build Docker image
+
+        stage('Docker Build') {
+            steps {
+                sh '''
+                    set -e
+
+                    echo "Building Docker image..."
+
+                    docker build \
+                        -t ${DOCKER_IMAGE}:${BUILD_NUMBER} \
+                        -t ${DOCKER_IMAGE}:latest .
+
+                    docker images ${DOCKER_IMAGE}
+                '''
+            }
+        }
+
+        // 6. Push image to Docker Hub
+
+        stage('Push to Docker Hub') {
+            steps {
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub',
+                        usernameVariable: 'DH_USER',
+                        passwordVariable: 'DH_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "Logging in to Docker Hub..."
+
+                        echo "$DH_TOKEN" | docker login \
+                            --username "$DH_USER" \
+                            --password-stdin
+
+                        echo "Pushing versioned image..."
+
+                        docker push ${DOCKER_IMAGE}:${BUILD_NUMBER}
+
+                        echo "Pushing latest image..."
+
+                        docker push ${DOCKER_IMAGE}:latest
+
+                        docker logout
+                    '''
+                }
+            }
+        }
+
+        // 7. Validate AWS credentials
+
+        stage('Validate AWS') {
+            steps {
+                withCredentials([
+                    [$class: 'AmazonWebServicesCredentialsBinding',
+                     credentialsId: 'aws-eks-creds']
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "Checking AWS identity..."
+
+                        aws sts get-caller-identity
+
+                        echo "Checking EKS cluster..."
+
+                        aws eks describe-cluster \
+                            --name "$EKS_CLUSTER_NAME" \
+                            --region "$AWS_DEFAULT_REGION" \
+                            --query 'cluster.{Name:name,Status:status}' \
+                            --output table
+                    '''
+                }
+            }
+        }
+
+        // 8. Configure EKS connection
+
+        stage('Configure EKS') {
+            steps {
+                withCredentials([
+                    [$class: 'AmazonWebServicesCredentialsBinding',
+                     credentialsId: 'aws-eks-creds']
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "Creating fresh EKS kubeconfig..."
+
+                        rm -f "$KUBECONFIG"
+
+                        aws eks update-kubeconfig \
+                            --region "$AWS_DEFAULT_REGION" \
+                            --name "$EKS_CLUSTER_NAME" \
+                            --kubeconfig "$KUBECONFIG"
+
+                        echo "EKS kubeconfig created."
+                    '''
+                }
+            }
+        }
+
+        // 9. Deploy application to EKS
+
+        stage('Deploy to EKS') {
+            steps {
+                withCredentials([
+                    [$class: 'AmazonWebServicesCredentialsBinding',
+                     credentialsId: 'aws-eks-creds']
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "Checking Kubernetes context..."
+
+                        kubectl config current-context
+
+                        echo "Creating namespace if required..."
+
+                        kubectl create namespace "$K8S_NAMESPACE" \
+                            --dry-run=client -o yaml | kubectl apply -f -
+
+                        echo "Creating or updating Deployment..."
+
+                        kubectl create deployment "$APP_NAME" \
+                            --image="${DOCKER_IMAGE}:${BUILD_NUMBER}" \
+                            --namespace="$K8S_NAMESPACE" \
+                            --dry-run=client -o yaml | kubectl apply -f -
+
+                        echo "Updating container image..."
+
+                        kubectl set image \
+                            deployment/"$APP_NAME" \
+                            "$APP_NAME"="${DOCKER_IMAGE}:${BUILD_NUMBER}" \
+                            --namespace="$K8S_NAMESPACE"
+
+                        echo "Creating or updating NodePort Service..."
+
+                        kubectl expose deployment "$APP_NAME" \
+                            --name=addressbook-service \
+                            --port=80 \
+                            --target-port=8080 \
+                            --type=NodePort \
+                            --namespace="$K8S_NAMESPACE" \
+                            --dry-run=client -o yaml | kubectl apply -f -
+
+                        echo "Waiting for rollout..."
+
+                        kubectl rollout status \
+                            deployment/"$APP_NAME" \
+                            --namespace="$K8S_NAMESPACE" \
+                            --timeout=180s
+                    '''
+                }
+            }
+        }
+
+        // 10. Verify deployment
+
+        stage('Verify EKS Deployment') {
+            steps {
+                withCredentials([
+                    [$class: 'AmazonWebServicesCredentialsBinding',
+                     credentialsId: 'aws-eks-creds']
+                ]) {
+                    sh '''
+                        set -e
+
+                        echo "================================"
+                        echo "DEPLOYMENT STATUS"
+                        echo "================================"
+
+                        kubectl get deployments \
+                            -n "$K8S_NAMESPACE"
+
+                        echo ""
+                        echo "================================"
+                        echo "POD STATUS"
+                        echo "================================"
+
+                        kubectl get pods \
+                            -n "$K8S_NAMESPACE" \
+                            -o wide
+
+                        echo ""
+                        echo "================================"
+                        echo "SERVICE STATUS"
+                        echo "================================"
+
+                        kubectl get svc \
+                            addressbook-service \
+                            -n "$K8S_NAMESPACE"
+
+                        echo ""
+                        echo "================================"
+                        echo "DEPLOYMENT SUCCESSFUL"
+                        echo "================================"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            echo '''
+            CI/CD PIPELINE SUCCESSFUL!
+
+            Application built successfully.
+            Docker image pushed to Docker Hub.
+            Application deployed to Amazon EKS.
+            '''
+        }
+
+        failure {
+            echo '''
+            CI/CD PIPELINE FAILED!
+
+            Check the failed stage in Jenkins console output.
+            '''
+        }
+
+        always {
+            sh '''
+                rm -f "$KUBECONFIG" || true
+                docker image prune -f || true
+            '''
+
+            echo 'Pipeline cleanup completed.'
+        }
+    }
+}
